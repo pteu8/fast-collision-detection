@@ -1363,8 +1363,7 @@ kernel void ms_reuse_ee(
                 msReverifyOwnEdges(own, qe, u.edgeCount, u.vertexCount, reordEdgeInfo, pos4, top);
                 if (hasRev) msTestEeQuad(rev, 4u, qe, u.edgeCount, u.vertexCount, 0.0f, 0u, false, reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
 
-                // Fast reuse consumes all four cached faces, including virtual samples.
-                // Preserve high-recall's rotating third endpoint face and top-2 virtual faces.
+                // Current-step VT faces: top-2 in fast mode; + rotating {2,3} & reverse scatter in high-recall mode
                 uint totalQ = 2u + (hasVirt ? min(vCnt, 32u) : 0u);
                 uint prevF = MS_INVALID_ID;
                 for (uint qi = 0u; qi < totalQ; qi++) {
@@ -1379,13 +1378,13 @@ kernel void ms_reuse_ee(
 #if MS_HIGH_RECALL
                     uint fLim = (qi < 2u) ? 3u : 2u;
 #else
-                    uint fLim = 4u;
+                    uint fLim = 2u;
 #endif
                     for (uint fj = 0u; fj < fLim; fj++) {
 #if MS_HIGH_RECALL
                         uint fSlot = (fj == 0u) ? vts.x : ((fj == 1u) ? vts.y : (evenStep ? vts.z : vts.w));
 #else
-                        uint fSlot = vts[fj];
+                        uint fSlot = (fj == 0u) ? vts.x : vts.y;
 #endif
                         if (fSlot >= maxSlot) continue;
                         if (fSlot == prevF || (qi >= 1u && fSlot == vt0x) || (qi >= 2u && fSlot == vt1x)) continue;
@@ -1413,6 +1412,25 @@ kernel void ms_reuse_ee(
 #endif
                     }
                 }
+
+#if !MS_HIGH_RECALL
+                // Fast mode: also test the 3rd/4th cached VT faces of the two edge endpoints (Reuse4).
+                // Separate pass keeps the shared face loop unchanged; virtual samples stay at 2 faces.
+                {
+                    uint4 ep0 = vtTop4Slot[u0] & MS_ID_MASK;
+                    uint4 ep1 = vtTop4Slot[u1] & MS_ID_MASK;
+                    uint4 extra = uint4(ep0.z, ep0.w, ep1.z, ep1.w);
+                    for (uint k = 0u; k < 4u; k++) {
+                        uint fSlot = extra[k];
+                        if (fSlot >= maxSlot || fSlot == vt0x || fSlot == vt1x) continue;
+                        if (k >= 2u && (fSlot == ep0.z || fSlot == ep0.w)) continue;
+                        uint4 fe = meshletFaceReordEdges4[fSlot];
+                        if (fe.w <= origE) continue;
+                        msTestEeQuad(fe, 3u, qe, u.edgeCount, u.vertexCount, 0.0f, 0u, false,
+                                     reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
+                    }
+                }
+#endif
 
                 // Topological neighbor propagation (ST-kNN Graph-JFA): pull rotating top-2 from 4 adjacent edges.
 #if MS_HIGH_RECALL

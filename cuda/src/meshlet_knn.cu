@@ -1529,16 +1529,12 @@ __global__ void ms_reuse_ee_kernel(
                         if (sv >= u.totalQueryCount) break;
                         raw = __ldg(vtTop4Slot + sv);
                     }
-                    // Fast reuse consumes all four cached faces, including virtual samples.
-                    // Preserve high-recall's rotating third endpoint face and top-2 virtual faces.
-                    constexpr uint32_t MAX_FJ = HIGH_RECALL ? 3u : 4u;
+                    constexpr uint32_t MAX_FJ = HIGH_RECALL ? 3u : 2u;
                     const uint32_t fLim = (HIGH_RECALL && qi < 2u) ? 3u : 2u;
                     #pragma unroll
                     for (uint32_t fj = 0u; fj < MAX_FJ; ++fj) {
                         if constexpr (HIGH_RECALL) { if (fj >= fLim) break; }
-                        const uint32_t fSlot = (HIGH_RECALL
-                            ? ((fj == 0u) ? raw.x : ((fj == 1u) ? raw.y : (evenStep ? raw.z : raw.w)))
-                            : msLane4(raw, fj)) & MS_ID_MASK;
+                        const uint32_t fSlot = ((fj == 0u) ? raw.x : ((fj == 1u) ? raw.y : (evenStep ? raw.z : raw.w))) & MS_ID_MASK;
                         if (fSlot >= maxSlot) continue;
                         if (fSlot == prevF || (qi >= 1u && fSlot == vt0x) || (qi >= 2u && fSlot == vt1x)) continue;
                         prevF = fSlot;
@@ -1553,6 +1549,22 @@ __global__ void ms_reuse_ee_kernel(
                         const uint32_t rs = revSlot + ((qi + fj) & 3u);
                         msTestEeQuad(fe, 3u, qe, u.edgeCount, u.vertexCount, HIGH_RECALL ? r2 : 0.0f, rs, doScat,
                                      reordEdgeInfo, pos4, reordVertAdj8, HIGH_RECALL ? eeRevOut : nullptr, top);
+                    }
+                }
+
+                if constexpr (!HIGH_RECALL) {
+                    // Fast mode: also test the 3rd/4th cached VT faces of the two edge endpoints (Reuse4).
+                    // Separate pass keeps the shared face loop unchanged; virtual samples stay at 2 faces.
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        const uint4 rq = ((k < 2u) ? rawVt0 : rawVt1);
+                        const uint32_t fSlot = ((k & 1u) ? rq.w : rq.z) & MS_ID_MASK;
+                        if (fSlot >= maxSlot || fSlot == vt0x || fSlot == vt1x) continue;
+                        if (k >= 2u && (fSlot == (rawVt0.z & MS_ID_MASK) || fSlot == (rawVt0.w & MS_ID_MASK))) continue;
+                        const uint4 fe = __ldg(meshletFaceReordEdges4 + fSlot);
+                        if (fe.w <= origE) continue;
+                        msTestEeQuad(fe, 3u, qe, u.edgeCount, u.vertexCount, 0.0f, revSlot + ((k + 2u) & 3u), false,
+                                     reordEdgeInfo, pos4, reordVertAdj8, nullptr, top);
                     }
                 }
 

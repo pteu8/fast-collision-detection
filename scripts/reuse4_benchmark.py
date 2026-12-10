@@ -65,6 +65,43 @@ def dump(path, value):
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
+def library_env(base, build):
+    # Colab may require inherited driver/compatibility paths and preload hooks.
+    # Select this arm's FCD library first, then retain the working host environment.
+    env = dict(base)
+    inherited = env.get('LD_LIBRARY_PATH', '')
+    env['LD_LIBRARY_PATH'] = str(build) + (os.pathsep + inherited if inherited else '')
+    return env
+
+def cuda_probe(runtime, env, log):
+    code = '''import ctypes as C, sys
+cuda = C.CDLL(sys.argv[1])
+cuda.cudaSetDevice.argtypes = [C.c_int]
+cuda.cudaSetDevice.restype = C.c_int
+cuda.cudaGetErrorString.argtypes = [C.c_int]
+cuda.cudaGetErrorString.restype = C.c_char_p
+rc = cuda.cudaSetDevice(0)
+print('cudaSetDevice:', rc, cuda.cudaGetErrorString(rc).decode(), flush=True)
+from pathlib import Path
+for line in Path('/proc/self/maps').read_text().splitlines():
+    if 'libcuda' in line: print(line)
+sys.exit(0 if rc == 0 else 1)
+'''
+    run([sys.executable, '-c', code, str(runtime)], env=env, log=log)
+
+def verify_reused_build(repo, record, revision):
+    if record.get('revision') != revision:
+        raise ValueError('Cached build revision mismatch')
+    paths = {'cuda_sha256': CUDA, 'main_sha256': 'cuda/bench/main.cpp',
+        'focused_sha256': 'cuda/bench/reuse4_focused.cpp',
+        'oracle_sha256': 'cuda/bench/oracle.hpp', 'scenes_sha256': 'bench/scenes.hpp',
+        'build_script_sha256': 'scripts/build_cuda.sh',
+        'binary_sha256': '.build/cuda/fcd-bench-focused',
+        'library_sha256': '.build/cuda/libFastCollisionCUDA.so'}
+    for key, path in paths.items():
+        if sha(repo / path) != record.get(key):
+            raise ValueError(f'Cached build changed: {key}')
+
 def run(cmd, cwd=None, log=None, env=None):
     print('>', ' '.join(map(str, cmd)), flush=True)
     if log:
@@ -132,6 +169,7 @@ def main():
     ap.add_argument('--pairs', type=int, default=6)
     ap.add_argument('--output', type=Path, default=Path('/content/reuse4_runs'))
     ap.add_argument('--official', action='store_true', help='Also run unchanged full official harness for each arm')
+    ap.add_argument('--reuse-builds', type=Path, help='Verify and reuse both builds from a previous run; all measurements restart')
     args = ap.parse_args()
     if args.pairs < 6 or args.pairs % 2:
         ap.error('--pairs must be an even number >= 6 for balanced AB/BA order')
@@ -163,20 +201,40 @@ def main():
         if not re.fullmatch(r'\d+\.\d+', cap):
             raise ValueError('Unrecognized compute capability')
         env = os.environ.copy()
-        # Device zero in both builds and runs; no inherited library path can select another arm.
-        env.update(CUDA_VISIBLE_DEVICES='0', FCD_CUDA_ARCH='sm_' + cap.replace('.', ''))
-        env.pop('LD_PRELOAD', None)
-        env.pop('LD_LIBRARY_PATH', None)
+        env['FCD_CUDA_ARCH'] = 'sm_' + cap.replace('.', '')
         manifest['cuda_arch'] = env['FCD_CUDA_ARCH']
+        manifest['loader_environment'] = {k: env.get(k) for k in
+            ['LD_LIBRARY_PATH', 'LD_PRELOAD', 'CUDA_VISIBLE_DEVICES']}
+        toolkit = Path(shutil.which('nvcc')).resolve().parent.parent
+        runtime = toolkit / 'lib64/libcudart.so'
+        if not runtime.exists():
+            runtime = toolkit / 'targets/x86_64-linux/lib/libcudart.so'
+        if not runtime.exists():
+            raise RuntimeError('Cannot locate toolkit CUDA runtime for preflight')
+        cuda_probe(runtime, env, logs / 'cuda-preflight.txt')
+        reuse = None
+        if args.reuse_builds:
+            reuse = json.loads((args.reuse_builds / 'manifest.json').read_text())
+            for key, value in [('experiment', args.experiment), ('upstream', UPSTREAM), ('pr_head', PR_HEAD)]:
+                if reuse.get(key) != value:
+                    raise ValueError(f'Previous run mismatch: {key}')
+            if args.official:
+                raise ValueError('Reuse supports focused runs only; official binaries were not hashed in the original manifest')
+            manifest['reused_builds_from'] = str(args.reuse_builds.resolve())
+            shutil.copy2(args.reuse_builds / 'manifest.json', ROOT / 'previous-manifest.json')
         label = HIGH if args.experiment == 'high' else FAST
         arms = [('A', PR_HEAD if args.experiment == 'high' else UPSTREAM), ('B', PR_HEAD)]
         for arm, revision in arms:
-            repo = sources / arm
-            run(['git', 'clone', '--quiet', '--no-checkout', REPO, str(repo)], log=logs / f'{arm}-clone.txt')
-            run(['git', 'checkout', '--detach', revision], cwd=repo, log=logs / f'{arm}-checkout.txt')
+            repo = (args.reuse_builds.resolve() / 'sources' / arm) if reuse else sources / arm
+            if reuse:
+                verify_reused_build(repo, reuse['arms'][arm], revision)
+                print(f'Reusing verified build {arm}; no compilation.', flush=True)
+            else:
+                run(['git', 'clone', '--quiet', '--no-checkout', REPO, str(repo)], log=logs / f'{arm}-clone.txt')
+                run(['git', 'checkout', '--detach', revision], cwd=repo, log=logs / f'{arm}-checkout.txt')
             if run(['git', 'rev-parse', 'HEAD'], cwd=repo).strip() != revision:
                 raise ValueError('Revision mismatch')
-            if args.experiment == 'high' and arm == 'B':
+            if not reuse and args.experiment == 'high' and arm == 'B':
                 src = repo / CUDA
                 src.write_text(high4_source(src.read_text()))
             # Record the precise experimental patch before making the untracked harness copy.
@@ -188,24 +246,34 @@ def main():
                 raise ValueError('Unexpected experimental source changes')
             original = repo / 'cuda/bench/main.cpp'
             focused = repo / 'cuda/bench/reuse4_focused.cpp'
-            focused.write_text(focused_source(original.read_text(), label))
+            expected_focused = focused_source(original.read_text(), label)
+            if reuse:
+                if focused.read_text() != expected_focused:
+                    raise ValueError('Cached focused harness differs from expected')
+            else:
+                focused.write_text(expected_focused)
             manifest['arms'][arm] = {'revision': revision, 'cuda_sha256': sha(repo / CUDA),
                 'main_sha256': sha(original), 'focused_sha256': sha(focused),
                 'oracle_sha256': sha(repo / 'cuda/bench/oracle.hpp'),
                 'scenes_sha256': sha(repo / 'bench/scenes.hpp'),
                 'build_script_sha256': sha(repo / 'scripts/build_cuda.sh')}
-            run(['bash', 'scripts/build_cuda.sh'], cwd=repo, log=logs / f'{arm}-build.txt', env=env)
             binary = repo / '.build/cuda/fcd-bench-focused'
-            run(['nvcc', '-std=c++17', '-O3', '--cudart', 'shared', '-Wno-deprecated-gpu-targets',
-                 '-Iinclude', '-Icuda/include', '-Icore/include', '-Icore/src', '-Icuda/src', '-Icuda/bench',
-                 'cuda/bench/reuse4_focused.cpp', 'core/src/collision_mesh.cpp',
-                 '-L.build/cuda', '-Xlinker', '-rpath,$ORIGIN', '-lFastCollisionCUDA', '-o', str(binary)],
-                cwd=repo, log=logs / f'{arm}-focused-build.txt', env=env)
-            arm_env = dict(env, LD_LIBRARY_PATH=str(binary.parent))
+            if not reuse:
+                run(['bash', 'scripts/build_cuda.sh'], cwd=repo, log=logs / f'{arm}-build.txt', env=env)
+                run(['nvcc', '-std=c++17', '-O3', '--cudart', 'shared', '-Wno-deprecated-gpu-targets',
+                     '-Iinclude', '-Icuda/include', '-Icore/include', '-Icore/src', '-Icuda/src', '-Icuda/bench',
+                     'cuda/bench/reuse4_focused.cpp', 'core/src/collision_mesh.cpp',
+                     '-L.build/cuda', '-Xlinker', '-rpath,$ORIGIN', '-lFastCollisionCUDA', '-o', str(binary)],
+                    cwd=repo, log=logs / f'{arm}-focused-build.txt', env=env)
+            arm_env = library_env(env, binary.parent)
             linked = run(['ldd', str(binary)], env=arm_env, log=logs / f'{arm}-ldd.txt')
             match = re.search(r'libFastCollisionCUDA\.so\s+=>\s+(\S+)', linked)
             if not match or Path(match.group(1)).resolve() != (binary.parent / 'libFastCollisionCUDA.so').resolve():
                 raise RuntimeError('Benchmark linked to the wrong library')
+            runtime_match = re.search(r'libcudart\.so[^\s]*\s+=>\s+(\S+)', linked)
+            if not runtime_match:
+                raise RuntimeError('Cannot identify linked CUDA runtime')
+            cuda_probe(runtime_match.group(1), arm_env, logs / f'{arm}-cuda-preflight.txt')
             manifest['arms'][arm].update(binary_sha256=sha(binary),
                 library_sha256=sha(binary.parent / 'libFastCollisionCUDA.so'))
         for key in ['main_sha256', 'focused_sha256', 'oracle_sha256', 'scenes_sha256', 'build_script_sha256']:
@@ -216,7 +284,7 @@ def main():
         measured = {'A': [], 'B': []}
         def benchmark(arm, tag, official=False):
             nonlocal device, names
-            repo = sources / arm
+            repo = (args.reuse_builds.resolve() / 'sources' / arm) if reuse else sources / arm
             build = repo / '.build/cuda'
             binary = build / ('fcd-bench-cuda' if official else 'fcd-bench-focused')
             telemetry(logs / f'{tag}-{arm}-gpu-before.txt')
@@ -226,7 +294,7 @@ def main():
             manifest['runs'].append(record)
             dump(manifest_path, manifest)
             run([str(binary), '--device-only', '--device', '0', '--json', str(output)],
-                cwd=repo, env=dict(env, LD_LIBRARY_PATH=str(build)), log=logs / f'{tag}-{arm}.txt')
+                cwd=repo, env=library_env(env, build), log=logs / f'{tag}-{arm}.txt')
             data, rows = checked_result(output, label, device, names, focused=not official)
             device = data['device']
             names = [s['name'] for s in data['scenes']]
